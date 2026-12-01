@@ -1064,15 +1064,31 @@ export class WorkerKernel implements KernelHandle {
 	 * Save the machine, as KernelInstance.snapshot(): the worker takes the
 	 * snapshot and transfers it here (its memory is not copied again).
 	 * Resume it with createKernel({ restore }), in worker mode or inline.
-	 * Host file systems are kept only with `commit`, while the kernel waits
-	 * at its consistent point (#commitHeld()); otherwise it rejects while
-	 * they are mounted.
+	 * Host file systems are saved here, while the kernel waits at its
+	 * consistent point (#commitHeld()), so a snapshot with one mounted goes
+	 * the way of `commit`: the worker holds the kernel there for as long
+	 * as the owner takes to save the mounts, then stops it (`stop`) or lets it
+	 * go on. A request in flight rejects it (try again), as inline.
 	 */
 	snapshot(opts: SnapshotOptions = {}): Promise<KernelSnapshot> {
 		if (this.#result) return Promise.reject(new Error(`snapshot: the kernel has exited (${this.#result.reason})`));
 		const { commit, hold } = opts;
-		const why = this.#mounts.snapshotBlocker(!!commit);
+		const why = this.#mounts.snapshotBlocker();
 		if (why) return Promise.reject(new Error(`snapshot: ${why}`));
+		if (!commit && !hold && this.#mounts.mounts.size) {
+			let held: KernelSnapshot | undefined;
+			return this.snapshot({
+				...opts,
+				// What a snapshot without commit does: no cache drop unless asked for or stopping.
+				dropCaches: opts.dropCaches ?? !!opts.stop,
+				commit: (s) => { held = s; },
+				hold: () => (opts.stop ? "stop" : "continue"),
+			}).then((s) => held ?? s, (e: unknown) => {
+				// A commit that cannot be made (a 9p request in flight) is an ordinary busy snapshot point here.
+				if (e instanceof SnapshotCommitError) throw new Error(e.message.replace(/^snapshot: not committed \((.*)\); the kernel runs on$/, "snapshot: $1"), { cause: e });
+				throw e;
+			});
+		}
 		if (commit !== undefined && typeof commit !== "function") return Promise.reject(new TypeError("snapshot: commit must be a function"));
 		if (hold !== undefined && (typeof hold !== "function" || !commit)) return Promise.reject(new TypeError("snapshot: hold must be a function, and needs commit"));
 		const id = this.#nextSync++;

@@ -181,8 +181,8 @@ parts that are easy to get wrong.
   snapshot, when a task does not park (the error names it), when block,
   net, vsock or shm queues are not empty at that point, or a 9p request
   is in flight (`VsockDevice.blocker()`), and while a mount or unmount
-  runs (`MountTable.snapshotBlocker()`; in worker mode also while anything
-  is mounted, unless the snapshot has `commit`: Host file systems below).
+  runs (`MountTable.snapshotBlocker()`); mounted host file systems do not
+  refuse it, inline or in worker mode (Host file systems below).
   `createKernel({ restore })` checks the CPU count
   (`snapshotCpuMismatch()`: every task resumes on the CPU it ran on, so a
   snapshot needs exactly its own count; `cpus` defaults to the
@@ -296,8 +296,8 @@ parts that are easy to get wrong.
   `test/api.test.ts` restores glimmer mid-test (picture, open devices,
   stream, a key) and a machine with network and vsock (old sessions end;
   wget, exec() and fetch() work after).
-- Host file systems in snapshots (mounts.ts, 9p.ts; in worker mode with
-  `commit`, below): inline the 9p server runs on the kernel's thread, so
+- Host file systems in snapshots (mounts.ts, 9p.ts; in worker mode saved
+  on the owner, below): inline the 9p server runs on the kernel's thread, so
   `VsockDevice.saveState()` saves the mounts at the snapshot point
   (`VsockSnapshot.mounts`: `MountTable.save()`). Every guest task is
   parked and a 9p request holds its task (killable wait) until answered,
@@ -327,6 +327,19 @@ parts that are easy to get wrong.
   session on a real VsockHost (GuestVsock: the guest's end of the vsock
   protocol), and `test/api.test.ts` a process with files open on a nodeFs
   mount, and a MemoryFs mount, across a restore.
+  What a restore guarantees, and what it does not: no dirty data is lost
+  or carried, because the mount's writes are unbuffered (Cache mode
+  below: each write(2) has reached the file system before the guest
+  continues, and a shared writable mmap is refused), so the snapshot holds
+  no data the file system lacks. The guest's cached pages and attributes
+  come back as they were; a file changed on the host meanwhile shows its
+  new content once the guest has run 1 s (`metatimeout`: a getattr then
+  drops the pages of a changed file), not at the first read; there is no
+  other invalidation. Locks are the guest kernel's own (the server answers
+  every lock request granted), so they stay in the saved memory and nothing
+  on the host side holds or loses them. A mount whose file system is not
+  given fails the restore, naming the path; there is no empty read-only
+  stand-in.
 - Any host that instantiates the kernel itself must provide the three
   `unkernel.kw_host_jit_*` imports (caps returning 0 is enough), and the
   display, input, sound, camera, vsock, shm, virtio and serial imports (kernel/devices.md;
@@ -591,18 +604,26 @@ parts that are easy to get wrong.
   write the store (an OpfsDisk: its requests in flight finish, its files are
   flushed and closed, later requests fail); `exportDisk(i)` returns
   `exportParts()` (CowDisk or OpfsDisk).
-- Snapshots in worker mode: `WorkerKernel.snapshot()` checks the mounts
-  here (the 9p servers run on the owner, which the worker's snapshot
-  point cannot save, so it refuses while anything is mounted unless the
-  snapshot has `commit`) and posts `snapshot`. With `commit` the owner
-  saves the mounts in `#commitHeld()`, while the kernel waits at its
+- Snapshots in worker mode: the 9p servers run on the owner, which the
+  worker's snapshot point cannot save, so a snapshot with anything
+  mounted goes the way of `commit`: `WorkerKernel.snapshot()` without a
+  `commit` or `hold` of the caller's makes its own (a commit that keeps
+  the snapshot, a hold that answers "stop" for `stop` and "continue"
+  otherwise, `dropCaches` as for a plain snapshot) and posts `snapshot`.
+  The owner saves the mounts in `#commitHeld()`, while the kernel waits at its
   consistent point: the guest's side is quiet there, and the owner's is
   unless a request is unanswered (`MountTable.snapshotBusy()`) or packets
   it sent have not reached the kernel yet (the worker counts those it
   delivered, `snapshot-held`'s `vsockIn`, against the owner's count);
-  either fails the commit, and the kernel goes on (a SnapshotCommitError,
-  as a busy snapshot point inline). `test/api.test.ts` saves a held open
-  file and resumes it in a worker. The worker runs
+  either fails the commit, and the kernel goes on (a SnapshotCommitError
+  with `commit`; without it a plain Error `snapshot: host file systems: ...`,
+  as a busy snapshot point inline). A guest task inside a 9p request the
+  host has not answered does not park: that rejects too (`snapshot: ...
+  did not park`), as inline; try again. The wait is the owner's save of the
+  mounts, a few ms. `test/api.test.ts` saves a held open file with `commit`,
+  and with `stop` and without (two mounts, an append file, a working
+  directory, a file deleted or changed on the host meanwhile, a request held
+  back) and resumes them in a worker. The worker runs
   `KernelInstance.snapshot()` and answers `snapshot-result` with the
   memory transferred (no second copy; shared from 2 GiB). Every `snapshot` is answered before
   `exit`: the exit waits for the snapshots in progress (at most 60 s of
