@@ -911,7 +911,7 @@ the machine run on, `{ stop: true }` stops it, and `{ commit }` stops it only
 once the snapshot is stored, so a failed save never loses the machine.
 Disks are not copied: a restore needs the same disks, unwritten since, and
 the same devices and CPU count, or `createKernel()` rejects with the reason.
-Host mounts (in worker mode only with `commit`) and detachable sessions
+Host mounts and detachable sessions
 survive a restore, and only a session on a pty can be detachable; other
 vsock sessions and TCP connections are reset. The encoded size grows with
 `memoryMiB` even for an idle guest (the base shell: 22 MiB at 512 MiB,
@@ -944,7 +944,8 @@ Node (2026-12-01, Alpine), `createKernel()` resolved about 150 ms later
 with `worker: true` (starting the worker), and from then on an `exec()`
 round trip (about 2.5 ms) and guest code ran at the same speed in both
 modes. In worker mode a snapshot taken while host file systems are mounted
-needs `commit`.
+keeps the guest at the snapshot point until its disks are durable and the
+mounts are saved, as with `commit`, also when the guest runs on afterwards.
 
 An SMP kernel boots on several CPUs with `cpus: 4` (at most `MAX_CPUS`,
 16, the kernel's limit), each CPU in a thread of its own on one shared

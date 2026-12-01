@@ -2851,7 +2851,7 @@ console.log(stdout.trim());
 		assert.equal((await vm2.exited).code, 0);
 	});
 
-	test("worker mode: snapshot({ commit }) keeps host file systems, and a process's open file on them, resumed in a worker; refused without commit",
+	test("worker mode: snapshot({ commit }) keeps host file systems, and a process's open file on them, resumed in a worker",
 		{ skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, async (t) => {
 		const dir = mkdtempSync(path.join(tmpdir(), "unkernel-api-"));
 		t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -2863,7 +2863,6 @@ console.log(stdout.trim());
 		const a = screen(vm);
 		await a.waitFor(PROMPT);
 		await vm.exec("true"); // createKernel's mounts are done
-		await assert.rejects(vm.snapshot({ stop: true }), /host file systems are mounted \(\/mnt\/h, \/mnt\/m\); unmount them first, or take it with commit/);
 		vm.write("echo guest > /mnt/m/g.txt; (exec 3<>/mnt/h/held.txt; echo before >&3; " +
 			"while [ ! -e /tmp/go ]; do usleep 20000; done; echo after >&3; echo done > /tmp/done) & echo held-ready\n");
 		await a.waitFor(/held-ready/);
@@ -2895,6 +2894,150 @@ console.log(stdout.trim());
 		}
 		assert.equal(readFileSync(path.join(dir, "held.txt"), "utf8"), "before\nafter\n", "a write through a file open across the restore, at its offset");
 		assert.equal((await vm2.exec("cat", ["/mnt/m/g.txt", "/mnt/m/m.txt"])).stdout, "guest\nmemory\n");
+		vm2.write("poweroff\n");
+		assert.equal((await vm2.exited).code, 0);
+	});
+
+	test("worker mode: a plain snapshot({ stop }) keeps writable host file systems: an append file, a working directory and a file with data just written, a file deleted and one changed on the host meanwhile, a new file, two mounts; a mount not given fails the restore naming it",
+		{ skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, async (t) => {
+		const dir = mkdtempSync(path.join(tmpdir(), "unkernel-api-"));
+		const dir2 = mkdtempSync(path.join(tmpdir(), "unkernel-api-"));
+		t.after(() => { rmSync(dir, { recursive: true, force: true }); rmSync(dir2, { recursive: true, force: true }); });
+		mkdirSync(path.join(dir, "d"));
+		writeFileSync(path.join(dir, "d", "in-d.txt"), "in d\n");
+		writeFileSync(path.join(dir, "log.txt"), "line 1\n");
+		writeFileSync(path.join(dir, "gone.txt"), "soon gone\n");
+		writeFileSync(path.join(dir, "edited.txt"), "before the edit\n");
+		writeFileSync(path.join(dir2, "vol2.txt"), "volume two\n");
+		const mounts = () => ({ "/mnt/h": nodeFs(dir), "/mnt/v": nodeFs(dir2) });
+		const vm = await boot(t, { worker: true, log: () => {}, mounts: mounts() });
+		assert.ok(vm instanceof sdk.WorkerKernel);
+		const a = screen(vm);
+		await a.waitFor(PROMPT);
+		await vm.exec("true"); // createKernel's mounts are done
+		// A process with an append file, a file it just wrote (no sync: the data is in nothing but what a write(2) left), a file that goes away,
+		// and a working directory on the mount; it waits for /tmp/go.
+		vm.write("(cd /mnt/h/d; exec 3>>/mnt/h/log.txt 4<>/mnt/h/gone.txt 5<>/mnt/v/vol2.txt; echo line 2 >&3; echo fresh > /mnt/h/fresh.txt; " +
+			"while [ ! -e /tmp/go ]; do usleep 20000; done; echo line 3 >&3; echo more >&5; echo x >&4 2>/tmp/e.out || echo write-failed >> /tmp/e.out; " +
+			"ls > /tmp/ls.out; cat /mnt/h/edited.txt > /tmp/edited.out; echo done > /tmp/done) & echo held-ready\n");
+		await a.waitFor(/held-ready/);
+		for (let i = 0; readFileSync(path.join(dir, "log.txt"), "utf8") !== "line 1\nline 2\n"; i++) {
+			if (i > 200) assert.fail("the guest's first write did not arrive");
+			await new Promise((r) => setTimeout(r, 25));
+		}
+		// Plain snapshot(): no commit, the mounts are mounted. A busy point (a request in flight) rejects: try again.
+		let snap: Awaited<ReturnType<typeof vm.snapshot>> | undefined;
+		for (let i = 0; !snap; i++) {
+			try {
+				snap = sdk.decodeSnapshot(sdk.encodeSnapshot(await vm.snapshot({ stop: true })));
+			} catch (e) {
+				if (i >= 20 || !/host file system/.test((e as Error).message)) throw e;
+			}
+		}
+		assert.equal((await vm.exited).kind, "stopped");
+		assert.deepEqual(snap.devices.vsock?.mounts?.mounts.map((m) => m.path).sort(), ["/mnt/h", "/mnt/v"]);
+		assert.ok(snap.devices.vsock!.mounts!.mounts.every((m) => !m.readOnly));
+		// Changed meanwhile, outside the machine.
+		rmSync(path.join(dir, "gone.txt"));
+		writeFileSync(path.join(dir, "edited.txt"), "after the edit, and longer\n");
+		writeFileSync(path.join(dir, "outside.txt"), "made outside\n");
+
+		await assert.rejects(boot(t, { worker: true, log: () => {}, restore: snap }), /snapshot: the snapshot has a host file system at \/mnt\/[hv], which this machine is not given/);
+		await assert.rejects(boot(t, { worker: true, log: () => {}, restore: snap, mounts: { "/mnt/h": nodeFs(dir) } }), /snapshot: the snapshot has a host file system at \/mnt\/v, which this machine is not given/);
+		const vm2 = await boot(t, { worker: true, log: () => {}, restore: snap, mounts: mounts() });
+		assert.ok(vm2 instanceof sdk.WorkerKernel);
+		assert.deepEqual([...vm2.mounts.keys()].sort(), ["/mnt/h", "/mnt/v"]);
+		await vm2.exec("touch", ["/tmp/go"]);
+		let out = "";
+		for (let i = 0; !/done/.test(out); i++) {
+			if (i > 100) assert.fail(`the process did not finish: ${out}`);
+			await new Promise((r) => setTimeout(r, 50));
+			out = (await vm2.exec("sh", ["-c", "cat /tmp/done 2>/dev/null; true"])).stdout;
+		}
+		assert.equal(readFileSync(path.join(dir, "log.txt"), "utf8"), "line 1\nline 2\nline 3\n", "the append file: the later write lands after the earlier ones");
+		assert.equal(readFileSync(path.join(dir, "fresh.txt"), "utf8"), "fresh\n", "data written just before the snapshot is on the host");
+		assert.equal(readFileSync(path.join(dir2, "vol2.txt"), "utf8"), "more\ne two\n", "the second mount's open file, written at offset 0");
+		assert.match((await vm2.exec("cat", ["/tmp/e.out"])).stdout, /Stale file handle[\s\S]*write-failed/, "the file deleted outside: a clean error, not a hang or another file");
+		assert.equal((await vm2.exec("cat", ["/tmp/ls.out"])).stdout, "in-d.txt\n", "the working directory on the mount lists");
+		assert.equal((await vm2.exec("cat", ["/tmp/edited.out"])).stdout, "after the edit, and longer\n", "a read returns the current data");
+		const r = await vm2.exec("sh", ["-c", "cat /mnt/h/outside.txt; echo new > /mnt/h/new.txt; ls /mnt/h /mnt/v"]);
+		assert.match(r.stdout, /^made outside\n/);
+		assert.match(r.stdout, /new\.txt/);
+		assert.equal(readFileSync(path.join(dir, "new.txt"), "utf8"), "new\n");
+		vm2.write("poweroff\n");
+		assert.equal((await vm2.exited).code, 0);
+	});
+
+	test("worker mode: a plain snapshot() with host file systems leaves the machine running, and the snapshot restores; a 9p request in flight rejects it, and it works once the request is answered",
+		{ skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, async (t) => {
+		const dir = mkdtempSync(path.join(tmpdir(), "unkernel-api-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		writeFileSync(path.join(dir, "slow.txt"), "slow data\n");
+		writeFileSync(path.join(dir, "log.txt"), "");
+		// A file system whose reads of slow.txt wait until the test lets them go.
+		const inner = nodeFs(dir);
+		let release!: () => void;
+		let gate: Promise<void> | undefined;
+		let reading = false;
+		const fs: typeof inner = new Proxy(inner, {
+			get(target, prop, recv) {
+				const v = Reflect.get(target, prop, recv);
+				if (prop !== "open" || typeof v !== "function") return v;
+				return async (p: string, flags: unknown) => {
+					const f = await (v as Function).call(target, p, flags);
+					if (p !== "/slow.txt") return f;
+					return new Proxy(f, {
+						get(ft, fp, fr) {
+							const fv = Reflect.get(ft, fp, fr);
+							if (fp !== "read" || typeof fv !== "function") return typeof fv === "function" ? fv.bind(ft) : fv;
+							return async (...args: unknown[]) => {
+								reading = true;
+								await gate;
+								return fv.apply(ft, args);
+							};
+						},
+					});
+				};
+			},
+		});
+		const vm = await boot(t, { worker: true, log: () => {}, mounts: { "/mnt/h": fs } });
+		assert.ok(vm instanceof sdk.WorkerKernel);
+		const a = screen(vm);
+		await a.waitFor(PROMPT);
+		await vm.exec("true");
+		// In flight: a guest process waits for a read the host holds back.
+		gate = new Promise<void>((r) => (release = r));
+		vm.write("(cat /mnt/h/slow.txt > /tmp/slow.out; echo slow-done > /tmp/slow.done) & echo bg-started\n");
+		await a.waitFor(/bg-started/);
+		for (let i = 0; !reading; i++) {
+			if (i > 200) assert.fail("the read never reached the host");
+			await new Promise((r) => setTimeout(r, 25));
+		}
+		// A busy snapshot point, as inline: a plain Error, not the SnapshotCommitError of a caller's commit.
+		await assert.rejects(vm.snapshot(), (e: unknown) => e instanceof Error && !(e instanceof sdk.SnapshotCommitError)
+			&& /^snapshot: (.*did not park|host file systems: )/.test(e.message));
+		release();
+		for (let i = 0; (await vm.exec("sh", ["-c", "cat /tmp/slow.done 2>/dev/null; true"])).stdout !== "slow-done\n"; i++) {
+			if (i > 100) assert.fail("the held-back read did not finish");
+			await new Promise((r) => setTimeout(r, 50));
+		}
+		// Not stopped: the machine runs on after the snapshot, on the same mount.
+		let snap: Awaited<ReturnType<typeof vm.snapshot>> | undefined;
+		for (let i = 0; !snap; i++) {
+			try {
+				snap = sdk.decodeSnapshot(sdk.encodeSnapshot(await vm.snapshot()));
+			} catch (e) {
+				if (i >= 20 || !/host file system/.test((e as Error).message)) throw e;
+			}
+		}
+		assert.equal(await Promise.race([vm.exited.then(() => "exited"), new Promise((r) => setTimeout(r, 100, "running"))]), "running", "the kernel runs on");
+		assert.equal((await vm.exec("sh", ["-c", "echo on >> /mnt/h/log.txt; cat /tmp/slow.out"])).stdout, "slow data\n");
+		assert.equal(readFileSync(path.join(dir, "log.txt"), "utf8"), "on\n");
+		assert.deepEqual(snap.devices.vsock?.mounts?.mounts.map((m) => m.path), ["/mnt/h"]);
+		await vm.stop({ reason: "test" });
+
+		const vm2 = await boot(t, { worker: true, log: () => {}, restore: snap, mounts: { "/mnt/h": nodeFs(dir) } });
+		assert.equal((await vm2.exec("sh", ["-c", "echo again >> /mnt/h/log.txt; cat /mnt/h/log.txt"])).stdout, "on\nagain\n");
 		vm2.write("poweroff\n");
 		assert.equal((await vm2.exited).code, 0);
 	});

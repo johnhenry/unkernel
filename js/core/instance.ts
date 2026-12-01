@@ -71,8 +71,7 @@ export interface CreateKernelOptions {
 	 * TCP connections do not survive: the guest's ends are reset, except
 	 * detachable terminal sessions (spawn() with `detachable`), which the
 	 * guest keeps detached for attach() (the snapshot's `ttys`). Host file
-	 * systems do, inline and in worker mode (a worker's own snapshot keeps
-	 * them only with commit): `mounts` must give one for each mount path
+	 * systems do, inline and in worker mode: `mounts` must give one for each mount path
 	 * in the snapshot, read-only as it was, and the guest's open files on
 	 * it are opened again by path (a file gone meanwhile answers ESTALE);
 	 * nothing of their files is in the snapshot. Other `mounts` are
@@ -1050,7 +1049,7 @@ export class KernelInstance implements KernelHandle {
 	 * the guest goes on (SnapshotOptions, SnapshotCommitError).
 	 */
 	snapshot(opts: SnapshotOptions = {}): Promise<KernelSnapshot> {
-		const why = this.#mounts.snapshotBlocker(true);
+		const why = this.#mounts.snapshotBlocker();
 		if (why) return Promise.reject(new Error(`snapshot: ${why}`));
 		return this.kernel.snapshot(opts);
 	}

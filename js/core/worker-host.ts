@@ -283,6 +283,10 @@ export class WorkerKernel implements KernelHandle {
 		resolve: (s: KernelSnapshot) => void; reject: (e: Error) => void;
 		commit?: SnapshotOptions["commit"]; hold?: SnapshotOptions["hold"];
 		held?: KernelSnapshot; abort?: AbortController; committed?: boolean; holding?: AbortController; decided?: boolean;
+		/** The commit and hold are the snapshot's own, made for host file systems (snapshot()). */
+		own?: boolean;
+		/** Why #commitHeld() could not save the host file systems. */
+		busy?: string;
 	}>();
 
 	/** @internal Use createKernel({ worker: true }). */
@@ -587,7 +591,9 @@ export class WorkerKernel implements KernelHandle {
 				break;
 			}
 			w.abort?.abort(new Error(m.error));
-			w.reject(m.commitFailed ? new SnapshotCommitError(m.error, { timedOut: m.timedOut }) : new Error(m.error));
+			const e = m.commitFailed ? new SnapshotCommitError(m.error, { timedOut: m.timedOut }) : new Error(m.error);
+			// The host file systems were busy for a snapshot without the caller's commit: a busy snapshot point, as inline.
+			w.reject(m.commitFailed && w.own && w.busy ? new Error(`snapshot: host file systems: ${w.busy}`, { cause: e }) : e);
 			break;
 		}
 		case "profile-result":
@@ -1051,20 +1057,36 @@ export class WorkerKernel implements KernelHandle {
 	 * Save the machine, as KernelInstance.snapshot(): the worker takes the
 	 * snapshot and transfers it here (its memory is not copied again).
 	 * Resume it with createKernel({ restore }), in worker mode or inline.
-	 * Host file systems are kept only with `commit`, while the kernel waits
-	 * at its consistent point (#commitHeld()); otherwise it rejects while
-	 * they are mounted.
+	 * Host file systems are saved here, while the kernel waits at its
+	 * consistent point (#commitHeld()), so a snapshot with one mounted and
+	 * no `commit` of the caller's goes the way of `commit` (`own`): its own
+	 * commit keeps the snapshot, and its own hold stops the kernel (`stop`)
+	 * or lets it go on. The kernel waits there until its disks are durable
+	 * and the mounts are saved, not just for the copy (the guest's clocks
+	 * advance by the wait). A request in flight rejects it with a plain
+	 * Error (try again), as a busy snapshot point inline; a disk that fails
+	 * or is not durable within `commitTimeoutMs` rejects it with a
+	 * SnapshotCommitError, the kernel going on.
 	 */
 	snapshot(opts: SnapshotOptions = {}): Promise<KernelSnapshot> {
 		if (this.#result) return Promise.reject(new Error(`snapshot: the kernel has exited (${this.#result.reason})`));
-		const { commit, hold } = opts;
-		const why = this.#mounts.snapshotBlocker(!!commit);
+		let { commit, hold } = opts;
+		const why = this.#mounts.snapshotBlocker();
 		if (why) return Promise.reject(new Error(`snapshot: ${why}`));
 		if (commit !== undefined && typeof commit !== "function") return Promise.reject(new TypeError("snapshot: commit must be a function"));
 		if (hold !== undefined && (typeof hold !== "function" || !commit)) return Promise.reject(new TypeError("snapshot: hold must be a function, and needs commit"));
+		const own = !commit && this.#mounts.mounts.size > 0;
+		if (own) {
+			const { stop } = opts;
+			// #commitHeld() keeps the snapshot (`held`), which snapshot-result resolves with.
+			commit = () => {};
+			hold = () => (stop ? "stop" : "continue");
+			// No cache drop unless asked for or stopping, as a snapshot without commit.
+			opts = { ...opts, dropCaches: opts.dropCaches ?? !!stop };
+		}
 		const id = this.#nextSync++;
 		return new Promise((resolve, reject) => {
-			this.#snapshots.set(id, { resolve, reject, commit, hold });
+			this.#snapshots.set(id, { resolve, reject, commit, hold, own });
 			const drop = opts.dropCaches === undefined ? {} : { dropCaches: opts.dropCaches };
 			this.#endpoint.post(commit ? { t: "snapshot", id, commit: true, commitTimeoutMs: opts.commitTimeoutMs, ...(hold ? { hold: true } : {}), ...drop } : { t: "snapshot", id, stop: opts.stop, ...drop });
 		});
@@ -1089,6 +1111,7 @@ export class WorkerKernel implements KernelHandle {
 		if (this.#mounts.mounts.size) {
 			const busy = vsockIn !== this.#vsockSent ? `${this.#vsockSent - vsockIn} vsock packets are on the way to the guest` : this.#mounts.snapshotBusy();
 			if (busy) {
+				w.busy = busy;
 				if (!this.#result) this.#endpoint.post({ t: "snapshot-commit", id, ok: false, error: `host file systems: ${busy}` });
 				return;
 			}
