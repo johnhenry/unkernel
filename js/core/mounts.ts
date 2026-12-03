@@ -31,7 +31,7 @@
 // changes; a new one has its own content, which the guest sees within 1 s,
 // as any host change).
 
-import { P9_PORT, serve9p, type P9Export, type P9ExportSnapshot, type P9Server } from "./9p.ts";
+import { MIN_MSIZE, MSIZE, P9_PORT, serve9p, type P9Export, type P9ExportSnapshot, type P9Server } from "./9p.ts";
 import type { Fs } from "./fs.ts";
 import { MemoryFs, type FsTree } from "./memfs.ts";
 import { PtyError, execSubprocess, type ExecResult } from "./tty.ts";
@@ -47,6 +47,14 @@ export interface MountOptions {
 	timeout?: number;
 	/** How long a handler may take before the guest's request fails with ETIMEDOUT (and a log line), in ms; 0 for never. Default 30000. */
 	requestTimeout?: number;
+	/**
+	 * The largest 9p message the guest may use on this mount, header included, in bytes: a whole number from 4096 to 131072
+	 * (the default). The guest's 9p client allocates two buffers of this size per request in flight, in physically contiguous
+	 * memory; a smaller size makes them easier to get when the guest is near its memory limit, at the price of more requests
+	 * for large transfers. Mounts with a smaller size run one at a time, and alone: the guest names the file system only
+	 * after the size is agreed.
+	 */
+	msize?: number;
 }
 
 export interface MountSpec extends MountOptions {
@@ -129,7 +137,13 @@ export function snapshotMountMismatch(saved: MountsSnapshot | undefined, given: 
 
 const BOOT_TIMEOUT_MS = 120000;
 const DEFAULT_TIMEOUT_MS = 30000;
-const SPEC_KEYS = new Set(["fs", "readOnly", "timeout", "requestTimeout"]);
+const SPEC_KEYS = new Set(["fs", "readOnly", "timeout", "requestTimeout", "msize"]);
+
+/** @internal EINVAL unless `msize` is unset or a whole number within the server's bounds. */
+export function checkMountMsize(msize: unknown): void {
+	if (msize === undefined) return;
+	if (typeof msize !== "number" || !Number.isInteger(msize) || msize < MIN_MSIZE || msize > MSIZE) throw new MountError("EINVAL", `msize ${String(msize)}: a whole number from ${MIN_MSIZE} to ${MSIZE}`);
+}
 
 const isFs = (v: unknown): v is Fs => !!v && typeof v === "object" && typeof (v as Fs).getattr === "function";
 
@@ -165,6 +179,7 @@ export function parseMounts(mounts: MountsOption | undefined, vsock: boolean): P
 	const list = Object.entries(mounts).map(([path, v]): Parsed => {
 		const { fs, ...opts } = isSpec(v) ? v : { fs: v as FsSource };
 		toFs(fs); // checks it
+		checkMountMsize(opts.msize);
 		return { path: normalizeMountPath(path), fs, opts };
 	});
 	if (list.length && !vsock) throw new MountError("ENODEV", "createKernel({ mounts }) needs the vsock device (the 9p server and kwtty run over it); it was turned off (vsock: false)");
@@ -228,12 +243,43 @@ export async function guestRun(vsock: Vsock, file: string, args: string[], timeo
 	}
 }
 
+/**
+ * @internal Which mounts may be connecting to the host (running kw9p) at once: any number of ordinary ones, or one with a smaller msize
+ * alone, since the host cannot tell their connections apart before the guest attaches. First come, first served.
+ */
+export class ConnectGate {
+	#connecting = 0;
+	#alone = false;
+	#waiting: Array<{ alone: boolean; go: () => void }> = [];
+
+	enter(alone: boolean): Promise<void> {
+		if (!this.#waiting.length && !this.#alone && (!alone || !this.#connecting)) {
+			this.#connecting++;
+			this.#alone = alone;
+			return Promise.resolve();
+		}
+		return new Promise((go) => this.#waiting.push({ alone, go }));
+	}
+
+	leave(): void {
+		this.#connecting--;
+		this.#alone = false;
+		for (let w = this.#waiting[0]; w && !this.#alone && (!w.alone || !this.#connecting); w = this.#waiting[0]) {
+			this.#waiting.shift();
+			this.#connecting++;
+			this.#alone = w.alone;
+			w.go();
+		}
+	}
+}
+
 /** @internal The mounts of one instance (KernelInstance and WorkerKernel each have one). */
 export class MountTable {
 	#vsock: Vsock | undefined;
 	#log: (msg: string) => void;
 	#server: P9Server | undefined;
 	#mounts = new Map<string, MountHandle>();
+	#gate = new ConnectGate();
 	/** createKernel's mounts while they run: rejects with the first failure. */
 	#boot: Promise<unknown> | undefined;
 	#down = false;
@@ -300,7 +346,7 @@ export class MountTable {
 			const conn = vsock.adopt(m.export.conn);
 			// The kernel's socket: guest port (the connection's remote end) : host port.
 			keep.add(`${m.export.conn.remotePort}:${m.export.conn.localPort}`);
-			const exp = await this.#server.restoreExport(toFs(g.fs), { readOnly: m.readOnly, timeout: g.opts.requestTimeout }, m.export, conn);
+			const exp = await this.#server.restoreExport(toFs(g.fs), { readOnly: m.readOnly, timeout: g.opts.requestTimeout, msize: g.opts.msize }, m.export, conn);
 			const h = new MountHandle(this, exp, m.path, m.readOnly);
 			h.state = "mounted";
 			this.#mounts.set(m.path, h);
@@ -351,7 +397,8 @@ export class MountTable {
 				throw new MountError("EBUSY", `cannot serve 9p on vsock port ${P9_PORT}: ${(e as Error)?.message ?? e}`, e);
 			}
 		}
-		const exp = this.#server.add(fs, { readOnly: opts.readOnly, timeout: opts.requestTimeout });
+		checkMountMsize(opts.msize);
+		const exp = this.#server.add(fs, { readOnly: opts.readOnly, timeout: opts.requestTimeout, msize: opts.msize });
 		const h = new MountHandle(this, exp, p, !!opts.readOnly);
 		this.#mounts.set(p, h);
 		this.#watch(h);
@@ -361,7 +408,11 @@ export class MountTable {
 		};
 		const timeout = opts.timeout ?? DEFAULT_TIMEOUT_MS;
 		let r: ExecResult<string>;
+		// The guest agrees on the message size before it names the file system, so a mount with a smaller size connects alone.
+		const small = exp.msize < MSIZE;
+		await this.#gate.enter(small);
 		try {
+			if (small) this.#server.expect(exp);
 			r = await guestRun(vsock, KWBOX, ["9p", exp.name, p, ...(opts.readOnly ? ["ro"] : [])], timeout);
 		} catch (e) {
 			const code = e instanceof PtyError ? e.code : "";
@@ -370,6 +421,9 @@ export class MountTable {
 			if (code === "ETIMEDOUT") fail(new MountError("ETIMEDOUT", `mount ${p}: ${/killed/.test(msg) ? msg : `no answer from the guest's kwtty within ${timeout} ms (an image without kwtty, or still booting?)`}`, e));
 			if (code === "EREMOTE" && noKwbox(msg)) fail(new MountError("ENOENT", `mount ${p}: the guest has no ${KWBOX} (a base from before kwbox)`, e));
 			fail(new MountError("EREMOTE", `mount ${p}: ${msg}`, e));
+		} finally {
+			if (small) this.#server.expect(undefined);
+			this.#gate.leave();
 		}
 		if (r!.exitCode !== 0) {
 			// kw9p's last line is "kw9p: what: text (errno N)".

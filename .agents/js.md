@@ -1435,7 +1435,11 @@ parts that are easy to get wrong.
   the kernel exits.
 - Connection (`Connection` in 9p.ts): framing with at most one copy
   (`P9FrameAssembler`), Tversion answered there (msize the smaller of the
-  client's and 128 KiB), the first Tattach binds the export. At most 16
+  client's and 128 KiB, or of the export's `msize` that `P9Server.expect()`
+  names: Tversion comes before the Tattach that names the export, so
+  `MountTable` lets a mount with a smaller `msize` connect alone,
+  `ConnectGate`), the first Tattach binds the export (its replies are
+  bounded by the export's msize whatever was agreed). At most 16
   requests run per connection, each holding its slot until its reply is
   sent (replies alive <= 16 x msize); 16 more wait parsed, then the
   connection stops reading, so vsock credit stops the guest. Tflush always
@@ -1555,7 +1559,9 @@ parts that are easy to get wrong.
   `stop()`.
 - msize: 128 KiB. 64 KiB to 1 MiB were measured (2026-11-15): no
   consistent gain above 128 KiB inline or in a worker, and each request in
-  flight costs the guest two msize buffers.
+  flight costs the guest two msize buffers. `MountOptions.msize` lowers it
+  per mount (4096 to 131072): the buffers are physically contiguous
+  allocations in the guest, which a guest at its memory limit may not get.
 - Tests: `pnpm test:9p` (`test/9p.test.ts`, no kernel: the server against
   a fake Vsock and a 9P2000.L client written in the test) and
   `test/api.test.ts` (inline and worker; skipped when the kernel has no

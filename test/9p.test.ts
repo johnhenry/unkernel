@@ -18,7 +18,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join as joinPath } from "node:path";
-import { MountError, normalizeMountPath, parseMounts, snapshotMountMismatch, toFs } from "../js/core/mounts.ts";
+import { ConnectGate, MountError, normalizeMountPath, parseMounts, snapshotMountMismatch, toFs } from "../js/core/mounts.ts";
 import { VSOCK_HEADER_SIZE, VSOCK_OP_CREDIT_REQUEST, VSOCK_OP_CREDIT_UPDATE, VSOCK_OP_REQUEST, VSOCK_OP_RESPONSE, VSOCK_OP_RST, VSOCK_OP_RW, VsockHost,
 	decodeVsockHeader, encodeVsockPacket, type Vsock, type VsockConnection, type VsockListener } from "../js/core/vsock.ts";
 
@@ -323,6 +323,65 @@ test("version, attach by name, walk, getattr, open and read; msize capped; unkno
 	const c3 = client();
 	await c3.version();
 	await assert.rejects(c3.attach(exp.name), errno(16));
+});
+
+test("msize per mount: Tversion on an unattached connection is answered with the expected export's size; replies never exceed it, whatever was agreed; the default is unchanged; bad values are refused", async () => {
+	const { srv, client } = setup();
+	const big = new Uint8Array(300 * 1024).fill(7);
+	const small = srv.add(new MemoryFs({ "big.bin": big }), { msize: 8192 });
+	const plain = srv.add(new MemoryFs({ "big.bin": big }));
+	assert.equal(small.msize, 8192);
+	assert.equal(plain.msize, 128 * 1024, "unset: the server's own size");
+	// Nothing expected: every size is agreed as before.
+	const a = client();
+	assert.equal((await a.version(1 << 24)).msize, 128 * 1024);
+	await a.attach(plain.name);
+	const fa = await a.open("big.bin");
+	assert.equal((await a.read(fa, 0, 1 << 20)).length, 128 * 1024 - 7 - 4, "the default's reads are as large as before");
+	// Expecting the small export: the answer is the smaller of the guest's size and the export's.
+	srv.expect(small);
+	const b = client();
+	assert.equal((await b.version(1 << 24)).msize, 8192);
+	const c = client();
+	assert.equal((await c.version(6000)).msize, 6000, "a guest that asks for less gets less");
+	assert.equal((await client().version(100)).msize, 4096, "never below 4096");
+	srv.expect(undefined);
+	assert.equal((await client().version(1 << 24)).msize, 128 * 1024, "back to the default once nothing is expected");
+	await b.attach(small.name);
+	const fb = await b.open("big.bin");
+	const part = await b.read(fb, 0, 1 << 20);
+	assert.equal(part.length, 8192 - 7 - 4, "a read is cut to fit the agreed size");
+	assert.ok(part.every((x) => x === 7));
+	// A connection that agreed on the default and then attached to the small export: its replies are still bounded by the export's size.
+	const e2 = srv.add(new MemoryFs({ "big.bin": big }), { msize: 16384 });
+	const f = client();
+	await f.version(1 << 24);
+	await f.attach(e2.name);
+	const ff = await f.open("big.bin");
+	assert.equal((await f.read(ff, 0, 1 << 20)).length, 16384 - 7 - 4);
+	// Values the guest could not use are refused, at the server and in the options.
+	for (const bad of [0, 4095, 128 * 1024 + 1, 8192.5, Number.NaN]) {
+		assert.throws(() => srv.add(new MemoryFs(), { msize: bad }), /msize/);
+		assert.throws(() => parseMounts({ "/a": { fs: {}, msize: bad } }, true), (e: unknown) => e instanceof MountError && e.code === "EINVAL");
+	}
+	assert.throws(() => parseMounts({ "/a": { fs: {}, msize: "8192" as never } }, true), MountError);
+	assert.doesNotThrow(() => srv.add(new MemoryFs(), { msize: 4096 }));
+	assert.doesNotThrow(() => srv.add(new MemoryFs(), { msize: 128 * 1024 }));
+	assert.deepEqual(parseMounts({ "/a": { fs: {}, msize: 8192 }, "/b": {} }, true).map((m) => m.opts), [{ msize: 8192 }, {}]);
+});
+
+test("ConnectGate: ordinary mounts connect together, one with a smaller msize alone, in the order they came", async () => {
+	const gate = new ConnectGate();
+	const log: string[] = [];
+	const run = async (name: string, alone: boolean, ms: number) => {
+		await gate.enter(alone);
+		log.push(`+${name}`);
+		await tick(ms);
+		log.push(`-${name}`);
+		gate.leave();
+	};
+	await Promise.all([run("a", false, 10), run("b", false, 5), run("s", true, 5), run("c", false, 5), run("d", false, 5), run("t", true, 1), run("e", false, 1)]);
+	assert.deepEqual(log, ["+a", "+b", "-b", "-a", "+s", "-s", "+c", "+d", "-c", "-d", "+t", "-t", "+e", "-e"]);
 });
 
 test("qid.version changes with the data; qid.path is stable across renames and matches readdir's; a fid follows a rename; a backend without inode numbers gets path hashes", async () => {

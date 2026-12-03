@@ -63,7 +63,9 @@ import { errorText } from "./output.ts";
 /** The 9p server's vsock port (the 9P well-known port; kw9p's). */
 export const P9_PORT = 564;
 /** The msize the server offers: the largest message, header included (kw9p asks for the same). */
-const MSIZE = 128 * 1024;
+export const MSIZE = 128 * 1024;
+/** The smallest msize an export may ask for (the guest's 9p client refuses less than 4096). */
+export const MIN_MSIZE = 4096;
 /** How long a handler may take before the guest gets ETIMEDOUT, in ms (MountOptions.requestTimeout). */
 const DEFAULT_TIMEOUT = 30000;
 const P9_VERSION = "9P2000.L";
@@ -100,6 +102,8 @@ export interface P9Export {
 	readonly name: string;
 	readonly removed: boolean;
 	readonly stats: MountStats;
+	/** The largest message the guest may use on it, header included. */
+	readonly msize: number;
 	/** Its guest connection is open. */
 	readonly connected: boolean;
 	/** Called when its guest connection opens (true) or ends (false). */
@@ -135,7 +139,16 @@ export interface P9ExportSnapshot {
 /** @internal */
 export interface P9Server {
 	/** Serve `fs` (EROFS for every change with readOnly; handlers time out after `timeout` ms, 0 for never). */
-	add(fs: Fs, opts?: { readOnly?: boolean; timeout?: number }): P9Export;
+	add(fs: Fs, opts?: { readOnly?: boolean; timeout?: number; msize?: number }): P9Export;
+	/**
+	 * Tversion comes before Tattach, which is what names the export, so the
+	 * server cannot tell which export a new connection is for when it
+	 * answers Tversion. While `e` is set, a connection that has not
+	 * attached answers Tversion with at most e.msize. The caller makes sure
+	 * only that export's mount is connecting (MountTable does); a stray
+	 * connection then gets the smaller buffers, never wrong replies.
+	 */
+	expect(e: P9Export | undefined): void;
 	/** Stop listening, reset every connection and drop every export. */
 	close(): void;
 	/** The number the next export's name gets (fs1, fs2, ...); a restore continues it. */
@@ -150,7 +163,7 @@ export interface P9Server {
 	 * fids; open files are opened again by path (ESTALE for those that
 	 * cannot be).
 	 */
-	restoreExport(fs: Fs, opts: { readOnly?: boolean; timeout?: number }, saved: P9ExportSnapshot, conn: VsockConnection): Promise<P9Export>;
+	restoreExport(fs: Fs, opts: { readOnly?: boolean; timeout?: number; msize?: number }, saved: P9ExportSnapshot, conn: VsockConnection): Promise<P9Export>;
 }
 
 /** @internal Listen on vsock port 564. Throws a VsockError EADDRINUSE if the port is taken. */
@@ -367,6 +380,8 @@ class Export implements P9Export {
 	readonly fs: Fs;
 	readonly readOnly: boolean;
 	readonly timeout: number;
+	/** The largest message the guest may use on this export, header included (MountOptions.msize). */
+	readonly msize: number;
 	readonly stats: MountStats = { requests: 0, errors: 0, bytesRead: 0, bytesWritten: 0 };
 	/** The connection that attached first; it stays bound after it ends, so the export is never attached again. */
 	conn: Connection | undefined;
@@ -375,12 +390,13 @@ class Export implements P9Export {
 	readonly server: Server;
 	removed = false;
 
-	constructor(server: Server, name: string, fs: Fs, readOnly: boolean, timeout: number) {
+	constructor(server: Server, name: string, fs: Fs, readOnly: boolean, timeout: number, msize: number) {
 		this.server = server;
 		this.name = name;
 		this.fs = fs;
 		this.readOnly = readOnly;
 		this.timeout = timeout;
+		this.msize = msize;
 	}
 
 	/** Its connection attached (true) or ended (false). */
@@ -398,6 +414,13 @@ class Export implements P9Export {
 		this.server.forget(this);
 		if (this.connected) this.conn!.reset();
 	}
+}
+
+/** `msize` as an export's: a whole number from MIN_MSIZE to MSIZE; unset is MSIZE. */
+function checkMsize(msize: number | undefined): number {
+	if (msize === undefined) return MSIZE;
+	if (!Number.isInteger(msize) || msize < MIN_MSIZE || msize > MSIZE) throw new FsError("EINVAL", `msize ${msize}: a whole number from ${MIN_MSIZE} to ${MSIZE}`);
+	return msize;
 }
 
 class Server implements P9Server {
@@ -419,9 +442,20 @@ class Server implements P9Server {
 		});
 	}
 
-	add(fs: Fs, opts: { readOnly?: boolean; timeout?: number } = {}): P9Export {
+	#expected: Export | undefined;
+
+	/** The largest msize a Tversion on a connection that has not attached may be answered with. */
+	get versionLimit(): number {
+		return this.#expected?.msize ?? MSIZE;
+	}
+
+	expect(e: P9Export | undefined): void {
+		this.#expected = e as Export | undefined;
+	}
+
+	add(fs: Fs, opts: { readOnly?: boolean; timeout?: number; msize?: number } = {}): P9Export {
 		if (this.#closed) throw new FsError("ECONNABORTED", "the 9p server is closed");
-		const e = new Export(this, `fs${this.next++}`, fs, !!opts.readOnly, opts.timeout ?? DEFAULT_TIMEOUT);
+		const e = new Export(this, `fs${this.next++}`, fs, !!opts.readOnly, opts.timeout ?? DEFAULT_TIMEOUT, checkMsize(opts.msize));
 		this.#exports.set(e.name, e);
 		this.#users.set(fs, (this.#users.get(fs) ?? 0) + 1);
 		return e;
@@ -438,15 +472,15 @@ class Server implements P9Server {
 		return { name: e.name, ...e.conn!.save() };
 	}
 
-	async restoreExport(fs: Fs, opts: { readOnly?: boolean; timeout?: number }, saved: P9ExportSnapshot, conn: VsockConnection): Promise<P9Export> {
+	async restoreExport(fs: Fs, opts: { readOnly?: boolean; timeout?: number; msize?: number }, saved: P9ExportSnapshot, conn: VsockConnection): Promise<P9Export> {
 		if (this.#closed) throw new FsError("ECONNABORTED", "the 9p server is closed");
 		if (this.#exports.has(saved.name)) throw new FsError("EEXIST", `export ${saved.name} exists`);
-		const e = new Export(this, saved.name, fs, !!opts.readOnly, opts.timeout ?? DEFAULT_TIMEOUT);
+		const e = new Export(this, saved.name, fs, !!opts.readOnly, opts.timeout ?? DEFAULT_TIMEOUT, checkMsize(opts.msize));
 		this.#exports.set(e.name, e);
 		this.#users.set(fs, (this.#users.get(fs) ?? 0) + 1);
 		const n = /^fs(\d+)$/.exec(saved.name);
 		if (n) this.next = Math.max(this.next, Number(n[1]) + 1);
-		const session = new Session(e, Math.max(4096, Math.min(saved.msize, MSIZE)));
+		const session = new Session(e, Math.max(MIN_MSIZE, Math.min(saved.msize, e.msize)));
 		await session.restore(saved.fids);
 		const c = new Connection(this, conn, session);
 		this.#conns.add(c);
@@ -582,7 +616,7 @@ class Connection {
 		if (!session && type === Tversion) {
 			try {
 				const r = new Reader(frame);
-				this.#msize = Math.max(4096, Math.min(r.u32(), MSIZE));
+				this.#msize = Math.max(MIN_MSIZE, Math.min(r.u32(), this.#server.versionLimit));
 				const version = r.str();
 				this.#send(new Writer(32).u32(this.#msize).str(version.startsWith(P9_VERSION) ? P9_VERSION : "unknown").finish(Tversion + 1, tag));
 			} catch {
@@ -608,7 +642,8 @@ class Connection {
 				this.#send(errorReply(tag, ERRNO.EBUSY!));
 				return;
 			}
-			this.#session = new Session(exp, this.#msize);
+			// The replies are bounded by the export's msize even when Tversion could not know it.
+			this.#session = new Session(exp, Math.min(this.#msize, exp.msize));
 			exp.opened(this, true);
 			exp.stats.requests++;
 		} else if (!session) {
@@ -1049,7 +1084,7 @@ class Session {
 			// A second Tversion: a new session on this connection.
 			const msize = r.u32();
 			const version = r.str();
-			this.#msize = Math.max(4096, Math.min(msize, this.#msize));
+			this.#msize = Math.max(MIN_MSIZE, Math.min(msize, this.#msize));
 			for (const f of this.#fids.values()) this.#closeFile(f);
 			this.#fids.clear();
 			return new Writer(32).u32(this.#msize).str(version.startsWith(P9_VERSION) ? P9_VERSION : "unknown");
