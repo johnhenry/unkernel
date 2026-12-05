@@ -14,6 +14,7 @@ import { fold, sum16 } from "../js/core/net-checksum.ts";
 import { RemoteTunnel } from "../js/core/net-tunnel.ts";
 import { wispBackend } from "../js/core/net-wisp.ts";
 import { fetchRoutes } from "../js/core/net-fetch.ts";
+import { buildNet, coreDevices } from "../js/core/devices.ts";
 import { directBackend } from "../js/node/net.ts";
 import { acceptWebSocket } from "./ws-server.ts";
 import { GUEST, GUEST_MAC, collect, csum, echoTest, eth, ipv4, mkStack, parse, tcp, udp, until, withWisp } from "./net-helpers.ts";
@@ -1077,4 +1078,32 @@ test("exit node: a RemoteTunnel claims 0.0.0.0/0, routes it only while the exit 
 	rt.configure({ ...base, claims: ["100.64.0.0/10"], routes: ["100.64.0.7/32"] });
 	assert.equal(rt.routesIPv4(ip4("93.184.215.14")), false);
 	assert.equal(rt.exitDNS, null);
+});
+
+test("offline backend (spec): the device is there, but TCP is reset, names are NXDOMAIN and UDP is port unreachable, the host's loopback too", async () => {
+	const srv = createServer((s) => s.end("leaked"));
+	await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+	const port = (srv.address() as AddressInfo).port;
+	let accepted = 0;
+	srv.on("connection", () => accepted++);
+	const ctx = { module: new WebAssembly.Module(Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0)), log: () => {}, onDiskError: () => {} };
+	try {
+		const stack = buildNet({ kind: "net", backend: { kind: "offline" }, hostLoopback: true }, coreDevices, ctx)!;
+		assert.ok(stack instanceof NetStack);
+		const out: ReturnType<typeof parse>[] = [];
+		stack.output = (f) => out.push(parse(f));
+		stack.send(tcp(40000, ip4("10.0.2.2"), port, 100, 0, 2));
+		stack.send(tcp(40001, ip4("93.184.215.14"), 80, 100, 0, 2));
+		await until(() => out.length === 2);
+		assert.deepEqual(out.splice(0).map((p) => [p.flags, p.ack]), [[4 | 16, 101], [4 | 16, 101]]);
+		stack.send(udp(3001, ip4("10.0.2.3"), 53, dnsQuery("example.com", 7)));
+		await until(() => out.length === 1);
+		assert.equal(out.shift()!.payload[3]! & 15, 3, "NXDOMAIN");
+		stack.send(udp(5000, ip4("1.1.1.1"), 123, new Uint8Array(48)));
+		assert.deepEqual([out[0]?.icmpType, out[0]?.f[35]], [3, 3], "port unreachable");
+		stack.close();
+		assert.equal(accepted, 0);
+	} finally {
+		srv.close();
+	}
 });

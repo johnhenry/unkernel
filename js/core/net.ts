@@ -124,6 +124,28 @@ export interface NetBackend {
 }
 
 /**
+ * A backend that reaches nothing (the spec { kind: "offline" }): every
+ * connection is refused (the guest gets a reset), every name is unknown
+ * (NXDOMAIN), and with no udp() or ping() datagrams and echo requests get
+ * ICMP errors. The guest still has eth0, DHCP and the gateway, so a
+ * snapshot taken with a network restores on it, cut off.
+ */
+export function offlineBackend(): NetBackend {
+	return {
+		connect(_addr, ev) {
+			let live = true;
+			queueMicrotask(() => {
+				if (live) ev.onClose(Object.assign(new Error("the network is offline"), { code: "ECONNREFUSED" }));
+			});
+			return { write() {}, end() {}, destroy() { live = false; }, pause() {}, resume() {}, buffered: 0 };
+		},
+		lookup: async (name) => {
+			throw Object.assign(new Error(`${name}: the network is offline`), { code: "ENOTFOUND" });
+		},
+	};
+}
+
+/**
  * A layer-3 tunnel beside the backend (e.g. a Tailscale node, loaded only
  * when asked for): IPv4 packets from the guest to destinations it routes
  * skip the TCP terminator and go to sendPacket() with the guest's

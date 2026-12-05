@@ -2229,6 +2229,11 @@ parts that are easy to get wrong.
 - `directBackend()` (Node only, the CLI's default) uses host sockets (a
   connected `dgram` socket per UDP flow) and `dns.lookup`. With
   `hostLoopback`, 10.0.2.2 goes to the host's 127.0.0.1.
+- `offlineBackend()` (everywhere; the spec `{ kind: "offline" }`) reaches
+  nothing: connects are refused (RST), lookups are NXDOMAIN, UDP and
+  echo requests get ICMP errors, `hostLoopback` included. The guest keeps
+  eth0, DHCP and the gateway, so a snapshot taken with a network restores
+  on it cut off (a restore needs the device; snapshotDeviceMismatch()).
 - `wispBackend()` multiplexes connections and UDP flows (stream type 2,
   one DATA packet per datagram, no credit; dropped while the WebSocket
   buffers more than 1 MiB) over one WebSocket to a Wisp v1 server. The

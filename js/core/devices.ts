@@ -24,8 +24,10 @@
 //                  from the kernel bundle's unkernel.datadisk template or
 //                  bytes; the page's /data, openDataDisk())
 //   net    a NetStack over a backend: "direct" (Node: host sockets, the
-//          CLI's default) or "wisp" (a Wisp server; everywhere, with
-//          `routes` answered by fetch(), net-fetch.ts), optionally with
+//          CLI's default), "wisp" (a Wisp server; everywhere, with
+//          `routes` answered by fetch(), net-fetch.ts) or "offline"
+//          (everywhere: reaches nothing, to restore a snapshot that had
+//          a network without letting it out), optionally with
 //          `tailscale`: a Tailscale node as a layer-3 tunnel beside the
 //          backend (tailscale/client.ts, imported only then, on the
 //          caller's thread: in worker mode the worker's NetStack passes the
@@ -34,7 +36,7 @@
 import { BaseDisk, CowDisk, F_RO, HttpBase, type BlockDevice, type CowDiskStats } from "./block.ts";
 import { OpfsDisk, type OpfsDiskStats } from "./opfs-disk.ts";
 import { BootError } from "./load.ts";
-import { NetStack, type NetBackend, type NetTunnel } from "./net.ts";
+import { NetStack, offlineBackend, type NetBackend, type NetTunnel } from "./net.ts";
 import type { ControlState } from "./tailscale/control.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
 import { fetchRoutes } from "./net-fetch.ts";
@@ -99,6 +101,8 @@ export interface NetSpec extends SpecCommon {
 	kind: "net";
 	backend:
 		| { kind: "direct" }
+		/** Reaches nothing (net.ts offlineBackend()): a device that goes nowhere, e.g. to restore a snapshot that had a network, cut off. */
+		| { kind: "offline" }
 		| {
 			kind: "wisp"; servers: string | string[]; headers?: Record<string, string>;
 			/** Plain HTTP to these host names is answered with fetch() from these base URLs (net-fetch.ts fetchRoutes()). */
@@ -174,7 +178,7 @@ export interface DeviceRegistry {
 	backends: Record<string, (spec: never, ctx: DeviceContext) => NetBackend>;
 }
 
-/** The universal kinds: "http" disks with the overlay in memory, and Wisp. */
+/** The universal kinds: "http" disks with the overlay in memory, Wisp, and offline. */
 export const coreDevices: DeviceRegistry = {
 	disks: {
 		async http(spec: HttpDiskSpec, ctx: DeviceContext) {
@@ -186,6 +190,7 @@ export const coreDevices: DeviceRegistry = {
 	backends: {
 		wisp: (spec: Extract<NetBackendSpec, { kind: "wisp" }>, ctx: DeviceContext) =>
 			wispBackend(spec.servers, { headers: spec.headers, log: ctx.log }),
+		offline: () => offlineBackend(),
 	},
 };
 
