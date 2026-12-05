@@ -2437,6 +2437,18 @@ console.log(stdout.trim());
 		await assert.rejects(boot(t, { restore: snap, log: () => {} }), /snapshot: the snapshot has no vsock device, but this machine is given one/);
 	});
 
+	for (const { worker, name } of MODES) test(`snapshot() called at once after createKernel(), while the guest boots, settles; the machine boots on, and so does its restore (${name})`, { timeout: 60_000 }, async (t) => {
+		const vm = await boot(t, { worker, vsock: false, log: () => {} });
+		const snap = await vm.snapshot();
+		await screen(vm).waitFor(PROMPT);
+		await vm.stop({ reason: "snapshot taken" });
+		const vm2 = await boot(t, { worker, vsock: false, restore: snap, log: () => {} });
+		const b = screen(vm2);
+		await b.waitFor(PROMPT);
+		vm2.write("echo restored-$((6*7))\n");
+		await b.waitFor(/restored-42/);
+	});
+
 	test("snapshot() leaves out the free pages: after a memory-heavy workload the file stays small, and tmpfs and a running process survive", async (t) => {
 		const vm = await boot(t, { vsock: false, log: () => {} });
 		assert.ok(vm instanceof sdk.KernelInstance);

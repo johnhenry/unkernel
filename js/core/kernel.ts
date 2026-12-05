@@ -430,6 +430,15 @@ export class Kernel {
 	netMac: Uint8Array | null = null;
 	/** The snapshot() in progress, until its consistent point. */
 	snapshotWaiter: SnapshotWaiter | null = null;
+	/**
+	 * The kernel takes IRQ_SNAPSHOT: kwparkd's device initcall (arch/wasm)
+	 * has registered it. Set at the first device probe (a wasm_driver_*_init
+	 * import, from drivers/ and sound/, whose device initcalls the link order
+	 * puts after arch's), or by a restore. Before it the kernel drops the bit.
+	 */
+	snapshotIrqReady = false;
+	/** The IRQ bits of a snapshot() asked for before snapshotIrqReady, raised then. */
+	snapshotIrqPending = 0;
 	/** snapshot({ commit }): the kernel waits at its consistent point for the commit (and a hold). */
 	snapshotHeld = false;
 	/** While snapshotHeld: settles once the sealed disks are durable (true) or failed (false); sync() answers with it. */
@@ -941,9 +950,23 @@ export class Kernel {
 			resolve, reject, stop: stop || !!commit, commit, commitTimeoutMs: Math.max(0, Number(commitTimeoutMs) || 0), hold,
 		}));
 		// Both bits at once: the kernel takes them together (one it does not know is ignored).
-		this.setIrqBits(1 << IRQ_SNAPSHOT | (dropCaches ? 1 << IRQ_DROP_CACHES : 0));
-		this.wake();
+		const bits = 1 << IRQ_SNAPSHOT | (dropCaches ? 1 << IRQ_DROP_CACHES : 0);
+		// Still booting: raised once the kernel can take them (snapshotIrqReady).
+		if (!this.snapshotIrqReady) this.snapshotIrqPending = bits;
+		else {
+			this.setIrqBits(bits);
+			this.wake();
+		}
 		return p;
+	}
+
+	/** The kernel probed its first device, so it takes IRQ_SNAPSHOT now: raise a snapshot() asked for before. */
+	markSnapshotIrqReady(): void {
+		if (this.snapshotIrqReady) return;
+		this.snapshotIrqReady = true;
+		const bits = this.snapshotIrqPending;
+		this.snapshotIrqPending = 0;
+		if (bits && this.snapshotWaiter) this.setIrqBits(bits);
 	}
 
 	/** Put a snapshot into the fresh instance's memory (boot(), KernelConfig.restore). */
@@ -960,6 +983,7 @@ export class Kernel {
 		// size makes hvc_wasm read the new one.
 		const resized = !!this.consoleSize && this.consoleSize !== s.consoleSize;
 		this.dv().setUint32(this.irqAddr!, resized ? 1 << IRQ_CONSOLE : 0, true);
+		this.snapshotIrqReady = true;
 		if (!this.consoleSize) this.consoleSize = s.consoleSize;
 		this.wasi.monoOffset = s.monotonicMs - performance.now();
 		this.restoreDevices(s.devices ?? {});
@@ -1241,6 +1265,17 @@ export class Kernel {
 			}
 		}
 		if (missing.length) this.log(`[host] warning: unresolved imports: ${missing.join(", ")}`);
+		// Each device probe is called once, at boot: the first one marks snapshotIrqReady
+		// (at once for a kernel that has none).
+		const isProbe = (name: string) => /^wasm_driver_\w+_init$/.test(name);
+		if (!WebAssembly.Module.imports(this.opts.module).some((i) => i.module === "unkernel" && isProbe(i.name))) this.snapshotIrqReady = true;
+		for (const [name, probe] of Object.entries(unkernel)) {
+			if (!isProbe(name) || typeof probe !== "function") continue;
+			unkernel[name] = (...args: unknown[]) => {
+				k.markSnapshotIrqReady();
+				return probe(...args);
+			};
+		}
 		return imports as WebAssembly.Imports;
 	}
 
