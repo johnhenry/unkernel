@@ -577,7 +577,11 @@ parts that are easy to get wrong.
   (`Platform.distroSpec`, so a relative URL resolves against the page);
   the worker's disk indices skip it. Inline `createKernel` builds specs the
   same way, owns those disks and closes them at exit after their last
-  save. Worker mode takes specs only: a `BlockDevice`, `NetDevice` or
+  save. The distro and every disk spec are opened at once (`openDisks()`
+  in distro.ts, `buildDisks()`), since an `http` image's open waits for
+  its first chunk, and attached in their given order; a failure is the
+  first failing disk's in that order (the distro's first), and closes what
+  the others opened. Worker mode takes specs only: a `BlockDevice`, `NetDevice` or
   `NetBackend` object rejects with a `BootError` naming the spec to use.
 - `sync()` in worker mode is a round trip to `Kernel.requestSync()`. A
   request open at exit is answered false; one left when the worker died

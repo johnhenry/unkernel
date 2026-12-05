@@ -219,30 +219,50 @@ export interface SkippedDisk {
 	reason: string;
 }
 
+/** Close a disk built from a spec (a FileDisk's descriptor, a CowDisk's store), ignoring errors. */
+export async function closeDisk(d: BlockDevice): Promise<void> {
+	try {
+		const c = d as BlockDevice & { close?: () => void; store?: { close?: () => Promise<void> } | null };
+		if (typeof c.close === "function") c.close();
+		else await c.store?.close?.();
+	} catch {}
+}
+
 /**
  * Build the disks: objects are passed through, specs built by `registry`
- * in order. Returns the devices and the optional specs left out.
+ * all at once (an HTTP image's open waits for its first chunk, so a VM
+ * with several waits one round trip, not one each), attached in order.
+ * Returns the devices and the optional specs left out. A spec that fails
+ * and is not optional fails the build (the first such in order), and the
+ * disks built from the others are closed.
  */
 export async function buildDisks(items: ReadonlyArray<BlockDevice | DiskSpec>, registry: DeviceRegistry | undefined,
 	ctx: Omit<DeviceContext, "index">): Promise<{ disks: BlockDevice[]; skipped: SkippedDisk[] }> {
+	const results = await Promise.allSettled(items.map(async (item, index) => {
+		if (!isDiskSpec(item)) return item;
+		const make = registry?.disks[item.kind] as ((s: DiskSpec, c: DeviceContext) => Promise<BlockDevice> | BlockDevice) | undefined;
+		checkVersion(item, "disk kind");
+		if (!make) throw new BootError("support", `disk kind "${item.kind}" is not available on this platform`);
+		return await make(item, { ...ctx, index });
+	}));
 	const disks: BlockDevice[] = [], skipped: SkippedDisk[] = [];
 	for (let index = 0; index < items.length; index++) {
-		const item = items[index]!;
-		if (!isDiskSpec(item)) {
-			disks.push(item);
+		const item = items[index]!, r = results[index]!;
+		if (r.status === "fulfilled") {
+			disks.push(r.value);
 			continue;
 		}
-		const make = registry?.disks[item.kind] as ((s: DiskSpec, c: DeviceContext) => Promise<BlockDevice> | BlockDevice) | undefined;
-		try {
-			checkVersion(item, "disk kind");
-			if (!make) throw new BootError("support", `disk kind "${item.kind}" is not available on this platform`);
-			disks.push(await make(item, { ...ctx, index }));
-		} catch (e) {
-			const reason = (e as Error)?.message ?? String(e);
-			if (!item.optional) throw e instanceof BootError ? e : new BootError("boot", `disk ${index} (${item.kind}): ${reason}`, { cause: e });
-			ctx.log(`[host] disk ${index} (${item.kind}) left out: ${reason}`);
-			skipped.push({ index, kind: item.kind, reason });
+		const e = r.reason, kind = (item as DiskSpec).kind;
+		const reason = (e as Error)?.message ?? String(e);
+		if (!(item as DiskSpec).optional) {
+			for (let i = 0; i < items.length; i++) {
+				const o = results[i]!;
+				if (o.status === "fulfilled" && o.value !== items[i]) await closeDisk(o.value);
+			}
+			throw e instanceof BootError ? e : new BootError("boot", `disk ${index} (${kind}): ${reason}`, { cause: e });
 		}
+		ctx.log(`[host] disk ${index} (${kind}) left out: ${reason}`);
+		skipped.push({ index, kind, reason });
 	}
 	return { disks, skipped };
 }
