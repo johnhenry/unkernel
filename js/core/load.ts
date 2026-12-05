@@ -249,6 +249,14 @@ export async function loadKernelModule(src: KernelSource, opts: LoadOptions = {}
 		r = src;
 	}
 	const url = r.url || (isLocation(src) ? String(src) : "");
+	// A dev server answers a file it does not have with its index.html (Vite's
+	// dep optimizer moves the entry away from unkernel.wasm): say so, rather
+	// than a compile error about the magic word.
+	if (/^text\/html\b/i.test(r.headers.get("content-type") ?? "")) {
+		await r.body?.cancel().catch(() => {});
+		throw new BootError("download", `${url || "The kernel"} is an HTML page, not the kernel: a dev server's fallback for a file it does not serve? ` +
+			`With Vite, add "unkernel" to optimizeDeps.exclude, so that unkernel.wasm stays next to the entry`);
+	}
 	if (opts.smp || typeof WebAssembly.compileStreaming !== "function" || !r.body) return compile(await readResponse(r, url, { ...opts, what: "kernel" }));
 	// Progress counts the bytes as they arrive (a .wasm.gz's, against its Content-Length).
 	const [counted, readError] = withProgress(r, url, { ...opts, what: "kernel" });

@@ -354,7 +354,10 @@ const { code, kind } = await vm.exited;          // 0, "halt"
 Importing `unkernel` picks the Node or browser entry automatically, and
 `unkernel/node` or `unkernel/web` selects one explicitly. The kernel ships
 in the package (`unkernel/unkernel.wasm`) and loads from next to the entry,
-streamed and compiled while it downloads. It carries a small base system
+streamed and compiled while it downloads. A dev server that pre-bundles
+dependencies moves the entry away from it: with Vite, add
+`optimizeDeps: { exclude: ["unkernel"] }` to its config. The kernel
+carries a small base system
 that mounts a distro image read-only under an overlay root and runs its
 init; `createKernel()` without `distro` boots the base shell
 (busybox and unkernel's tools), which needs no download.

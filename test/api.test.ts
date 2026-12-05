@@ -435,6 +435,13 @@ console.log(stdout.trim());
 			(e: unknown) => e instanceof sdk.BootError && e.stage === "download" && e.message === "aborted");
 	});
 
+	test("loadKernelModule() refuses an HTML page in place of the kernel (a dev server's fallback) with an error that says so", async () => {
+		const page = () => new Response("<!doctype html><html><body></body></html>", { headers: { "content-type": "text/html; charset=utf-8" } });
+		for (const smp of [false, true])
+			await assert.rejects(sdk.loadKernelModule(page(), { smp }),
+				(e: unknown) => e instanceof sdk.BootError && e.stage === "download" && /HTML page/.test(e.message) && /optimizeDeps\.exclude/.test(e.message));
+	});
+
 	test("loadKernelModule() and loadBytes() read file: URLs and paths from disk; one Module boots several kernels, inline and in a worker, the SMP one on 2 CPUs", async (t) => {
 		const url = testKernel ? pathToFileURL(testKernel) : bundledKernelUrl;
 		const up = await sdk.loadKernelModule(url);
