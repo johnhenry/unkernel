@@ -16,7 +16,7 @@ import type { WorkerEndpoint } from "../core/worker-protocol.ts";
 export function spawnNodeWorker(): WorkerEndpoint {
 	const w = new Worker(new URL("./worker-entry.ts", import.meta.url));
 	return {
-		post: (msg, transfer) => w.postMessage(msg, transfer),
+		post: (msg, transfer) => w.postMessage(msg, transfer as import("node:worker_threads").Transferable[]),
 		listen(h) {
 			w.on("message", h.message);
 			w.on("error", h.error);

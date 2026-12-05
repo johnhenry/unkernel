@@ -30,7 +30,7 @@ import { prepareVa, startVa, type VaHost, type VaOption } from "./va.ts";
 import { inlineGpuLink, VirglGpuBackend } from "./gl-gpu.ts";
 import { Kernel, bundledBoot, moduleIsMemory64, type ExitResult, type KernelStats, type MemoryStage, type NetDevice } from "./kernel.ts";
 import { BootError, loadBytes, loadKernelModule, type BytesSource, type DownloadProgress, type KernelSource } from "./load.ts";
-import { NetStack, type NetBackend, type NetStats, type NetTunnel } from "./net.ts";
+import { NetStack, isNetBackend, type NetBackend, type NetStats, type NetTunnel } from "./net.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
 import { buildDisks, buildNet, isNetSpec, startTailscale, type DeviceRegistry, type DiskSpec, type NetSpec, type SkippedDisk } from "./devices.ts";
 import { openDistro, type DistroInfo, type DistroSource } from "./distro.ts";
@@ -134,9 +134,14 @@ export interface CreateKernelOptions {
 	/**
 	 * Network: a NetBackend (wrapped in a NetStack), a NetStack, any
 	 * NetDevice, or a spec ({ kind: "net", backend: { kind: "direct" } } on
-	 * Node, or { kind: "wisp", servers }). Default: none (the guest has no
-	 * eth0). The instance closes it (and its backend) when the kernel exits.
-	 * Worker mode takes a spec only. A spec's `tailscale` joins a tailnet
+	 * Node; the backend may also be { kind: "wisp", servers }, or
+	 * { kind: "port", port }: a backend served on the other end of a
+	 * MessagePort, net-port.ts, which carries TCP and lookups but not the
+	 * backend's udp() or ping()). Default: none
+	 * (the guest has no eth0). The instance closes it (and its backend) when
+	 * the kernel exits. Worker mode takes a spec or a NetBackend, which stays
+	 * on this thread and is served to the worker's NetStack over a
+	 * MessagePort; a NetDevice cannot cross. A spec's `tailscale` joins a tailnet
 	 * (Tailscale's code loads only then; its events go to onTailscale).
 	 */
 	net?: NetDevice | NetBackend | NetSpec;
@@ -707,10 +712,6 @@ export function attachBluetoothController(host: Bluetooth, controller: NonNullab
 	host.attach(controller).catch((e) => log(`[bluetooth] ${(e as Error)?.message ?? e}`));
 }
 
-function isBackend(n: NetDevice | NetBackend): n is NetBackend {
-	return typeof (n as NetBackend).connect === "function" && typeof (n as NetDevice).send !== "function";
-}
-
 /** A booted kernel: its console, its exit, and the low-level Kernel. */
 export class KernelInstance implements KernelHandle {
 	/** The low-level runtime object (imports, memory, IRQ bits). */
@@ -1276,7 +1277,7 @@ export async function createKernelOn(platform: Platform, opts: CreateKernelOptio
 	try {
 		if (isNetSpec(opts.net) && opts.net.tailscale && !opts.netTunnel) tailscale = await startTailscale(platform.tailscale, opts.net.tailscale, opts.onTailscale, log);
 		net = !opts.net ? undefined : isNetSpec(opts.net) ? buildNet(opts.net, platform.devices, devCtx, opts.netTunnel ?? tailscale)
-			: isBackend(opts.net) ? new NetStack({ backend: opts.net, log: opts.log }) : opts.net;
+			: isNetBackend(opts.net) ? new NetStack({ backend: opts.net, log: opts.log }) : opts.net;
 	} catch (e) {
 		void tailscale?.close();
 		throw e;

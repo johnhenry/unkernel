@@ -15,6 +15,8 @@
 
 import { isDiskSpec, isNetSpec, startTailscale, type DiskSpec, type DiskState, type NetSpec, type SkippedDisk } from "./devices.ts";
 import type { TailscaleClient } from "./tailscale/client.ts";
+import { isNetBackend, type NetBackend } from "./net.ts";
+import { serveNetBackend } from "./net-port.ts";
 import { distroSpecOf, readOnlySpec, type DistroInfo } from "./distro.ts";
 import type { DisplayFrame, DisplayMode, DisplayOption, DisplaySize } from "./display.ts";
 import type { Evdev, InputState } from "./input.ts";
@@ -51,7 +53,7 @@ import type { FromWorker, ToWorker, WorkerBootSpec, WorkerEndpoint, WorkerExit, 
 /** How long stop() waits for the worker to confirm (it first lets saves in flight commit, up to 10 s) before it ends the worker anyway. */
 const STOP_GRACE_MS = 12000;
 const SPEC_HINT = 'pass a spec instead: { kind: "file", path } on Node, { kind: "data", template: "bundled" } or { kind: "http", url } in browsers';
-const NET_HINT = 'pass a spec instead: { kind: "net", backend: { kind: "direct" } } on Node, or { kind: "net", backend: { kind: "wisp", servers } }';
+const NET_HINT = 'pass a NetBackend object, which stays on this thread, or a spec: { kind: "net", backend: { kind: "direct" } } on Node, { kind: "net", backend: { kind: "wisp", servers } } or { kind: "net", backend: { kind: "port", port } }';
 const STATS_INTERVAL_MS = 500;
 
 /** Throws (BootError "support") if worker mode cannot run with these options on this platform. */
@@ -64,10 +66,21 @@ export function checkWorkerOptions(platform: Platform, opts: CreateKernelOptions
 	const d = opts.distro;
 	if (d !== undefined && typeof d !== "string" && !(d instanceof URL) && !isDiskSpec(d))
 		throw new BootError("support", `createKernel({ worker: true }): distro is a BlockDevice object, which cannot cross to the worker; pass its path or URL, or a spec ({ kind: "file", path } on Node, { kind: "http", url })`);
-	if (opts.net && !isNetSpec(opts.net))
-		throw new BootError("support", `createKernel({ worker: true }): net is a NetDevice or NetBackend object, which cannot cross to the worker; ${NET_HINT}`);
+	if (opts.net && !isNetSpec(opts.net) && !isNetBackend(opts.net))
+		throw new BootError("support", `createKernel({ worker: true }): net is a NetDevice object, which cannot cross to the worker; ${NET_HINT}`);
 	if (typeof opts.vsock === "object" && opts.vsock.raw)
 		throw new BootError("support", "createKernel({ worker: true }): vsock.raw (the guest's packets in a callback) is inline only; use vm.vsock, which works in worker mode");
+}
+
+/**
+ * The network as it crosses: a spec as it is (a port in it is transferred), or a NetBackend object, which stays here:
+ * served on one end of a new channel while the worker's NetStack gets the other as a "port" spec.
+ */
+function toWorkerNet(net: CreateKernelOptions["net"], log: (msg: string) => void): [NetSpec | undefined, Array<ArrayBuffer | MessagePort>, { close(): void } | undefined] {
+	if (!net) return [undefined, [], undefined];
+	if (isNetSpec(net)) return [net, net.backend.kind === "port" ? [net.backend.port] : [], undefined];
+	const { port1, port2 } = new MessageChannel();
+	return [{ kind: "net", backend: { kind: "port", port: port2 } }, [port2], serveNetBackend(port1, net as NetBackend, { log })];
 }
 
 /** Disk specs as they cross: template bytes copied into buffers to transfer, relative URLs made absolute. */
@@ -1232,10 +1245,11 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			throw new BootError("boot", `snapshot: host file systems: ${(e as Error)?.message ?? e}`, { cause: e });
 		}
 	}
-	let spec: WorkerBootSpec, transfer: ArrayBuffer[];
+	let spec: WorkerBootSpec, transfer: Array<ArrayBuffer | MessagePort>;
 	let tailscale: TailscaleClient | undefined;
 	const inputAbort = opts.initrd == null ? undefined : new AbortController();
 	const inputSignal = inputAbort && signal ? AbortSignal.any([inputAbort.signal, signal]) : inputAbort?.signal ?? signal;
+	let netServer: { close(): void } | undefined;
 	try {
 		const prepareKernel = async (): Promise<[WorkerSource | WebAssembly.Module, ArrayBuffer[], number?]> => {
 			if (!compileHere) return toWorkerSource(src, platform, "kernel", progress, inputSignal);
@@ -1266,8 +1280,10 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			net = { ...net };
 			delete net.tailscale;
 		}
+		const [workerNet, netTransfer, server] = toWorkerNet(net, log);
+		netServer = server;
 		spec = {
-			kernel, initrd, disks, distro, net, netTunnel: tailscale?.tunnelConfig(),
+			kernel, initrd, disks, distro, net: workerNet, netTunnel: tailscale?.tunnelConfig(),
 			cmdline: opts.cmdline,
 			memoryMiB: opts.memoryMiB ?? platform.defaultMemoryMiB?.() ?? 2048,
 			memoryFallbackMiB: opts.memoryFallbackMiB ?? platform.defaultMemoryFallbackMiB,
@@ -1294,13 +1310,16 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			vsockKeep,
 			profile: opts.profile === true ? {} : opts.profile || undefined,
 		};
-		transfer = [...kernelTransfer, ...initrdTransfer, ...diskTransfer, ...restoreTransfer];
+		transfer = [...kernelTransfer, ...initrdTransfer, ...diskTransfer, ...restoreTransfer, ...netTransfer];
 	} catch (e) {
 		inputAbort?.abort(e);
 		void tailscale?.close();
+		netServer?.close();
 		vm.abandon((e as Error)?.message ?? String(e));
 		throw e;
 	}
+	// The backend and the port end the way the kernel does (a terminated worker closes its port too).
+	if (netServer) void vm.exited.then(() => netServer!.close());
 	// `signal` aborts the boot until createKernel() resolves, and has no effect after.
 	const onAbort = () => endpoint.post({ t: "abort" });
 	if (signal?.aborted) onAbort(); // before "boot": the worker's boot sees it aborted
@@ -1314,6 +1333,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 		const retry = compileHere && (typeof src === "string" || src instanceof URL || src instanceof ArrayBuffer || ArrayBuffer.isView(src));
 		if (!retry) {
 			void tailscale?.close();
+			netServer?.close();
 			vm.abandon((e as Error)?.message ?? String(e));
 			throw new BootError("support", `cannot send the kernel to the worker: ${(e as Error)?.message ?? e}`, { cause: e });
 		}
@@ -1323,6 +1343,7 @@ export async function createKernelInWorker(platform: Platform, opts: CreateKerne
 			endpoint.post({ t: "boot", spec: { ...spec, kernel, compileMs: undefined } }, [...transfer, ...kernelTransfer]);
 		} catch (e2) {
 			void tailscale?.close();
+			netServer?.close();
 			vm.abandon((e2 as Error)?.message ?? String(e2));
 			throw e2;
 		}
