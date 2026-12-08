@@ -3519,7 +3519,9 @@ static void fb_checks(void)
  * read, poll, nanosleep, futex and epoll_wait, or run hot() in user mode,
  * while this process requests cycles through /proc/kwpark (and is parked
  * itself while it waits). Interrupted sleeps must restart transparently;
- * only epoll_wait may return EINTR (as after SIGSTOP and SIGCONT).
+ * only epoll_wait may return EINTR (as after SIGSTOP and SIGCONT). This
+ * process also holds a PSI trigger, whose kernel thread (psimon) must park
+ * with the rest and still report CPU pressure after the cycles.
  */
 struct park_info {
 	unsigned req, done, users, kthreads;
@@ -3637,14 +3639,45 @@ static int park_child(int kind, int rfd, volatile int *shared, volatile int *ein
 	return 1;
 }
 
+/*
+ * One more spinner than CPUs: the trigger (written by this process) must
+ * fire, which only psimon does. An event from before is taken first.
+ */
+static int psi_fires(int psi)
+{
+	struct pollfd pf = { psi, POLLPRI, 0 };
+	pid_t kids[9];
+	int n = sysconf(_SC_NPROCESSORS_ONLN) + 1, i, r;
+
+	if (n < 2)
+		n = 2;
+	if (n > 9)
+		n = 9;
+	poll(&pf, 1, 0);
+	for (i = 0; i < n; i++)
+		if (!(kids[i] = fork()))
+			for (volatile unsigned long x = 0;; x++)
+				;
+	pf.revents = 0;
+	r = poll(&pf, 1, 5000);
+	for (i = 0; i < n; i++) {
+		if (kids[i] > 0) {
+			kill(kids[i], SIGKILL);
+			waitpid(kids[i], NULL, 0);
+		}
+	}
+	return r == 1 && (pf.revents & (POLLPRI | POLLERR)) == POLLPRI;
+}
+
 static void park_checks(void)
 {
 	struct park_info p = { 0 }, first;
-	int fds[PK_N][2], st[PK_N], bad_cycles = 0, ok_children = 0, i, n = 0;
+	int fds[PK_N][2], st[PK_N], bad_cycles = 0, ok_children = 0, i, n = 0, psi, fired = 0;
 	unsigned long long us_sum = 0, us_max = 0;
 	volatile int *shared;
 	pid_t pid[PK_N];
 	char wake[PK_N] = { 'r', 'p', 0, 0, 'e', 0 };
+	static const char trigger[] = "some 10000 500000";
 
 	if (park_read(&first)) {
 		CHECK(0, "park: no /proc/kwpark");
@@ -3658,6 +3691,13 @@ static void park_checks(void)
 		pid[i] = fork();
 		if (pid[i] == 0)
 			_exit(park_child(i, fds[i][0], &shared[0], &shared[1]));
+	}
+
+	/* A trigger written by root starts psimon (kernel/sched/psi.c). */
+	psi = open("/proc/pressure/cpu", O_RDWR | O_NONBLOCK);
+	if (psi >= 0 && write(psi, trigger, sizeof(trigger)) != sizeof(trigger)) {
+		close(psi);
+		psi = -1;
 	}
 
 	/* Let them block (or start computing), then park and resume 20 times. */
@@ -3687,11 +3727,135 @@ static void park_checks(void)
 		close(fds[i][0]);
 		close(fds[i][1]);
 	}
-	CHECK(!bad_cycles && ok_children == PK_N && p.users >= PK_N + 1 && p.kthreads > 0,
+	if (psi >= 0)
+		fired = psi_fires(psi);
+	CHECK(!bad_cycles && ok_children == PK_N && p.users >= PK_N + 1 && p.kthreads > 0 && fired,
 	      "park: %d/20 cycles (%u user tasks, %u kernel threads, %llu us mean, %llu us max); "
-	      "read, poll, nanosleep, futex restarted, epoll_wait EINTR %d times, hot() in user mode: %d/%d children ok",
-	      n, p.users, p.kthreads, n ? us_sum / n : 0, us_max, shared[1], ok_children, PK_N);
+	      "read, poll, nanosleep, futex restarted, epoll_wait EINTR %d times, hot() in user mode: %d/%d children ok; "
+	      "PSI trigger %s",
+	      n, p.users, p.kthreads, n ? us_sum / n : 0, us_max, shared[1], ok_children, PK_N,
+	      psi < 0 ? "REFUSED" : fired ? "held, fired after the cycles" : "held, DID NOT FIRE after the cycles");
+	if (psi >= 0)
+		close(psi);
 	munmap((void *)shared, 4096);
+}
+
+/* Busy until killed, adding to *n (a frozen task's count stays still). */
+static void freeze_counter(const char *name, volatile unsigned long *n)
+{
+	prctl(PR_SET_NAME, name);
+	for (;;)
+		(*n)++;
+}
+
+/* Wait until cgroup.events in @dir says "frozen 1" (up to 5 s). */
+static int freeze_wait(const char *dir)
+{
+	char path[128];
+	int i;
+
+	snprintf(path, sizeof(path), "%s/cgroup.events", dir);
+	for (i = 0; i < 500; i++) {
+		if (file_has(path, "frozen 1"))
+			return 0;
+		usleep(10000);
+	}
+	return -1;
+}
+
+/* Write @val to the file @name in the cgroup @dir. */
+static int cg_set(const char *dir, const char *name, const char *val)
+{
+	char path[128];
+	int fd, ok;
+
+	snprintf(path, sizeof(path), "%s/%s", dir, name);
+	fd = open(path, O_WRONLY);
+	ok = fd >= 0 && write(fd, val, strlen(val)) == (ssize_t)strlen(val);
+	if (fd >= 0)
+		close(fd);
+	return ok ? 0 : -1;
+}
+
+/*
+ * The cgroup v2 freezer across park cycles (park.c, kernel/signal.c): a
+ * frozen task leaves its trap to park and must trap again however the
+ * cycle ends. Two frozen children count in a busy loop; their counts must
+ * stay still across a cycle that completes and across one that fails
+ * because a stopped child cannot park (-EBUSY after 2 s), and the cgroup
+ * stays frozen.
+ */
+static void park_freeze_check(void)
+{
+	const char *root = "/tmp/kwtest-cg", *dir = "/tmp/kwtest-cg/frozen";
+	struct park_info done = { 0 }, failed = { 0 };
+	volatile unsigned long *n;
+	unsigned long n0 = 0, n1[2] = { 0 }, n2[2] = { 0 };
+	int ok = 0, stopped = 0, frozen = 0, status, i;
+	pid_t pid[3] = { -1, -1, -1 };
+	char buf[16];
+
+	mkdir(root, 0755);
+	if (mount("none", root, "cgroup2", 0, NULL) || mkdir(dir, 0755)) {
+		CHECK(0, "park: frozen cgroup: no cgroup2 (%s)", strerror(errno));
+		return;
+	}
+	n = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	n[0] = n[1] = 0;
+	pid[0] = fork();
+	if (pid[0] == 0)
+		freeze_counter("kwfrz-done", &n[0]);
+	snprintf(buf, sizeof(buf), "%d", pid[0]);
+	if (cg_set(dir, "cgroup.procs", buf) || cg_set(dir, "cgroup.freeze", "1") || freeze_wait(dir))
+		goto out;
+
+	/* A cycle that completes. */
+	n0 = n[0];
+	park_cycle(&done);
+	usleep(200000);
+	n1[0] = n[0];
+
+	/* One that fails: a second frozen child, and a stopped one that cannot park. */
+	pid[1] = fork();
+	if (pid[1] == 0)
+		freeze_counter("kwfrz-fail", &n[1]);
+	pid[2] = fork();
+	if (pid[2] == 0) {
+		for (;;)
+			pause();
+	}
+	kill(pid[2], SIGSTOP);
+	stopped = waitpid(pid[2], &status, WUNTRACED) == pid[2] && WIFSTOPPED(status);
+	snprintf(buf, sizeof(buf), "%d", pid[1]);
+	if (cg_set(dir, "cgroup.procs", buf) || freeze_wait(dir))
+		goto out;
+	ok = 1;
+	n1[1] = n[1];
+	park_cycle(&failed);
+	/* A frozen task that left its trap and missed the park would run meanwhile. */
+	sleep(1);
+	n2[0] = n[0];
+	n2[1] = n[1];
+	frozen = file_has("/tmp/kwtest-cg/frozen/cgroup.events", "frozen 1");
+out:
+	for (i = 0; i < 3; i++) {
+		if (pid[i] > 0) {
+			kill(pid[i], SIGKILL);
+			waitpid(pid[i], &status, 0);
+		}
+	}
+	rmdir(dir);
+	umount(root);
+	if (!ok)
+		CHECK(0, "park: frozen cgroup: could not freeze the children");
+	else
+		CHECK(!done.result && failed.result == -EBUSY && stopped && frozen && n1[0] == n0 &&
+		      n2[0] == n1[0] && n2[1] == n1[1],
+		      "park: frozen cgroup: a cycle that completes (result %d) and one that fails (result %d, "
+		      "blocker %s): frozen counts moved by %lu, %lu and %lu (want 0), cgroup %s",
+		      done.result, failed.result, failed.blocker, n1[0] - n0, n2[0] - n1[0], n2[1] - n1[1],
+		      frozen ? "frozen" : "NOT frozen");
+	munmap((void *)n, 4096);
 }
 
 /*
@@ -3763,6 +3927,80 @@ static void smp_checks(void)
 	      "smp: %ld CPUs; %d threads on CPUs %#lx: atomic add %u, cas %u, mutex %u (want %u, %u, %u)",
 	      online, made, cpus, smp_shared.amo, smp_shared.lrsc, smp_shared.locked,
 	      SMP_THREADS * SMP_ITERS, SMP_THREADS * SMP_ITERS, SMP_THREADS * (SMP_ITERS / 16));
+}
+
+/* Writes STR to PATH; 0 on success. */
+static int cg_write(const char *path, const char *str)
+{
+	int fd = open(path, O_WRONLY), ok;
+
+	if (fd < 0)
+		return -1;
+	ok = write(fd, str, strlen(str)) == (ssize_t)strlen(str);
+	close(fd);
+	return ok ? 0 : -1;
+}
+
+/*
+ * A fork in a cpuset other than the root one keeps the parent's affinity
+ * (cpuset_fork()): user tasks are held on their CPU (migrate_disable(),
+ * kernel/smp.md), so cpus_ptr is one CPU once the parent has switched out,
+ * and a child given cpus_ptr kept only that CPU (nproc 1 under systemd,
+ * which puts each service in a cpuset). In a cgroup2 cpuset made here,
+ * after a sleep (so this task is held), the child's sched_getaffinity()
+ * must still have every online CPU.
+ */
+static void cpuset_fork_checks(void)
+{
+	long online = sysconf(_SC_NPROCESSORS_ONLN);
+	const char *root = "/tmp/kwcg", *child = "/tmp/kwcg/kwtest";
+	unsigned long mask = 0, want = 0;
+	struct timespec ts = { 0, 20 * 1000 * 1000 };
+	char path[64], pid[16], ctl[256] = "";
+	int status = -1, ok, fd, had;
+	pid_t p;
+
+	if (online < 2) {
+		printf("ok   cpuset fork: one CPU online (skipped)\n");
+		return;
+	}
+	mkdir(root, 0755);
+	if (mount("cgroup2", root, "cgroup2", 0, NULL) && errno != EBUSY) {
+		CHECK(0, "cpuset fork: mount cgroup2: %s", strerror(errno));
+		return;
+	}
+	snprintf(path, sizeof(path), "%s/cgroup.subtree_control", root);
+	fd = open(path, O_RDONLY);
+	if (fd >= 0) {
+		if (read(fd, ctl, sizeof(ctl) - 1) < 0)
+			ctl[0] = 0;
+		close(fd);
+	}
+	had = strstr(ctl, "cpuset") != NULL;
+	ok = !cg_write(path, "+cpuset") && (!mkdir(child, 0755) || errno == EEXIST);
+	snprintf(path, sizeof(path), "%s/cgroup.procs", child);
+	snprintf(pid, sizeof(pid), "%d", getpid());
+	ok = ok && !cg_write(path, pid);
+	syscall(SYS_sched_getaffinity, 0, sizeof(want), &want);
+	nanosleep(&ts, NULL);
+	p = ok ? fork() : -1;
+	if (!p) {
+		syscall(SYS_sched_getaffinity, 0, sizeof(mask), &mask);
+		_exit(__builtin_popcountl(mask));
+	}
+	if (p > 0)
+		waitpid(p, &status, 0);
+	snprintf(path, sizeof(path), "%s/cgroup.procs", root);
+	cg_write(path, pid);
+	rmdir(child);
+	snprintf(path, sizeof(path), "%s/cgroup.subtree_control", root);
+	if (!had)
+		cg_write(path, "-cpuset");
+	umount(root);
+	CHECK(ok && p > 0 && WIFEXITED(status) && WEXITSTATUS(status) == __builtin_popcountl(want) &&
+	      __builtin_popcountl(want) == online,
+	      "cpuset fork: %ld CPUs; parent's mask %#lx, a child's in a cgroup2 cpuset has %d CPUs",
+	      online, want, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
 }
 
 /*
@@ -5070,6 +5308,7 @@ int main(int argc, char **argv)
 		uaccess_checks();
 		fb_checks();
 		smp_checks();
+		cpuset_fork_checks();
 		lse_smp_checks();
 		excl_smp_checks();
 		move_checks();
@@ -5198,7 +5437,9 @@ int main(int argc, char **argv)
 	shm_checks();
 	fb_checks();
 	park_checks();
+	park_freeze_check();
 	smp_checks();
+	cpuset_fork_checks();
 	lse_smp_checks();
 	excl_smp_checks();
 	move_checks();

@@ -611,9 +611,13 @@ parts that are easy to get wrong.
   otherwise, `dropCaches` as for a plain snapshot) and posts `snapshot`.
   The owner saves the mounts in `#commitHeld()`, while the kernel waits at its
   consistent point: the guest's side is quiet there, and the owner's is
-  unless a request is unanswered (`MountTable.snapshotBusy()`) or packets
-  it sent have not reached the kernel yet (the worker counts those it
-  delivered, `snapshot-held`'s `vsockIn`, against the owner's count);
+  unless a request is unanswered (`MountTable.snapshotBusy()`) or a packet
+  it sent on a mount's connection had not reached the kernel at the
+  snapshot point (`snapshot-held`'s `vsockIn`: the packets the kernel had
+  taken there, the worker's count less what its device still queues; the
+  owner keeps the ports of its latest 8192 packets to tell which
+  connections the others were on, and packets on other connections do
+  not count, since a restore resets those);
   either fails the commit, and the kernel goes on (a SnapshotCommitError
   with `commit`; without it a plain Error `snapshot: host file systems: ...`,
   as a busy snapshot point inline: the owner records the reason on the
@@ -629,7 +633,8 @@ parts that are easy to get wrong.
   `test/api.test.ts` saves a held open file with `commit`, and with `stop`
   and without (two mounts, an append file, a working directory, a file
   deleted or changed on the host meanwhile, a request held back) and
-  resumes them in a worker. The worker runs
+  resumes them in a worker, and commits while the owner streams to a
+  program's stdin. The worker runs
   `KernelInstance.snapshot()` and answers `snapshot-result` with the
   memory transferred (no second copy; shared from 2 GiB). Every `snapshot` is answered before
   `exit`: the exit waits for the snapshots in progress (at most 60 s of
@@ -1525,8 +1530,10 @@ parts that are easy to get wrong.
   and answers EILSEQ for such a link target.
 - Inode numbers: qid.path is the backend's (dev, ino) (dev << 40 xor ino),
   else a 63-bit hash of the path with the top bit set, which a rename
-  changes. Readdir entries carry the same numbers (nodeFs lstats each
-  entry, so `ls -i` matches `stat`). qid.version is the backend's
+  changes. The export root always gets the hash: Linux keeps a mount's root
+  inode, so a guest restored onto another host directory keeps its root.
+  Readdir entries carry the same numbers (nodeFs lstats each entry, so
+  `ls -i` matches `stat`). qid.version is the backend's
   `FsAttr.version`, else from mtime and size; a revalidation that sees it (or
   the size or mtime) change drops the file's cached pages. 0 makes the
   guest open the file P9L_DIRECT (no page cache; `fs/9p/fid.h`), which
@@ -2089,6 +2096,13 @@ parts that are easy to get wrong.
   directly, read-only). `HttpBase` with `strict` refuses a range whose
   total size or ETag (or Last-Modified) differs from what `open()` saw,
   so a changed image fails reads instead of mixing two images.
+  `ignoreValidator` (also in the `http` spec and `openDistroDisk()`; #239)
+  drops the validator from every check, strict or not, and from the
+  identity, and leaves the HTTP cache in its default mode: for hosts
+  whose edge nodes disagree on a file's ETag (GitHub Pages: its unpack
+  time, a second apart between nodes). Only the size then tells a
+  changed image, so it is safe with a URL that names one build (a
+  content hash in the file name).
 - `HttpBase` `prefetch` (default: the image's distro header, distro.ts;
   a number overrides it, `false` turns it off; the `http` spec's and
   `openDistroDisk()`'s `prefetch`): `open()` starts one streaming request

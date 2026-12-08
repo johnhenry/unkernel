@@ -620,6 +620,7 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 				break;
 			}
 			if (snapshots.has(id)) break;
+			const { kernel } = instance;
 			// With commit: the snapshot goes to the owner (memory transferred) while the
 			// kernel waits at its consistent point, and the owner's verdict ends the wait.
 			const commit = msg.commit ? (snap: KernelSnapshot, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
@@ -629,7 +630,9 @@ export function serveKernel(port: WorkerPort, options: ServeKernelOptions = {}):
 					reject(signal.reason as Error);
 				}, { once: true });
 				try {
-					post({ t: "snapshot-held", id, snapshot: sentSnapshot(snap), vsockIn }, snapshotTransfer(snap.memory));
+					// Counted as of the snapshot point: the device's queue was empty there (VsockDevice.blocker()),
+					// so what it holds now came while the kernel waited for its disks, after its state was saved.
+					post({ t: "snapshot-held", id, snapshot: sentSnapshot(snap), vsockIn: vsockIn - kernel.vsock.queued }, snapshotTransfer(snap.memory));
 				} catch (e) {
 					commits.delete(id);
 					reject(new Error(`the snapshot could not be posted: ${(e as Error)?.message ?? e}`));

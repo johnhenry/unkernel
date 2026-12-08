@@ -380,6 +380,8 @@ export class Kernel {
 	onStage: (stage: BootStage, detail?: MemoryStage | ExitResult) => void;
 	/** Settles with the first exit (halt, panic, trap, fatal, stop). */
 	exited: Promise<ExitResult>;
+	/** Aborted at the exit ("the kernel has ended (reason)"); a held snapshot's hold gets a signal tied to it until it decides. */
+	exitSignal: AbortSignal;
 	/** Record the exit (the first one wins). */
 	exit!: (res: ExitResult) => void;
 	/** The exit, once there is one. */
@@ -509,6 +511,9 @@ export class Kernel {
 			try { this.onStage("exit", res); } catch {}
 			r(res);
 		}));
+		const exit = new AbortController();
+		this.exitSignal = exit.signal;
+		void this.exited.then((res) => exit.abort(new Error(`the kernel has ended (${res.reason})`)));
 		this.stats = { switches: 0, idles: 0, yields: 0 };
 		this.block = new BlockHost(this, opts.disks ?? []);
 		const smp = WebAssembly.Module.imports(opts.module).some((i) => i.module === "unkernel" && i.name === "wasm_cpu_start");
@@ -1163,16 +1168,25 @@ export class Kernel {
 		}
 		cancel();
 		if (w.hold && !this.result) {
-			// Stored: no timeout from here on; the hold's own decision, or the kernel's end.
-			const ended = new AbortController();
-			void this.exited.then((r) => ended.abort(new Error(`the kernel has ended (${r.reason})`)));
-			const exited = this.exited.then(() => "ended" as const);
+			// Stored: no timeout from here on; the hold's own decision, or the kernel's end. A reaction on
+			// `exited` would keep this snapshot until the exit, and so would a listener the hold leaves on a
+			// signal that lives as long as the kernel: the hold gets a signal of its own, tied to the exit
+			// only until it decides.
+			const exit = this.exitSignal;
+			const held = new AbortController();
+			const ended = (): void => held.abort(exit.reason);
+			exit.addEventListener("abort", ended, { once: true });
 			let how: string;
 			try {
-				how = String(await Promise.race([Promise.resolve().then(() => w.hold!(snap, ended.signal)), exited]));
+				how = String(await Promise.race([
+					Promise.resolve().then(() => w.hold!(snap, held.signal)),
+					new Promise<"ended">((resolve) => held.signal.addEventListener("abort", () => resolve("ended"), { once: true })),
+				]));
 			} catch (e) {
 				this.log(`[host] snapshot: the hold failed (${(e as Error)?.message ?? e}); stopping at the snapshot`);
 				how = "stop";
+			} finally {
+				exit.removeEventListener("abort", ended);
 			}
 			if (how === "continue" && !this.result) {
 				this.#leaveHold(heldAt);
